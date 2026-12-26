@@ -1,4 +1,4 @@
-import { CALIBRATION } from './calibration-model.js';
+import { CALIBRATION } from './calibration-model.js?v=20261226';
 const sigmoid = (x) => 1 / (1 + Math.exp(-x));
 export function outcomeProbabilities(line, empty, level) {
   if (line.solved) return { black: line.score > 0 ? 1 : 0, white: line.score < 0 ? 1 : 0, draw: line.score === 0 ? 1 : 0 };

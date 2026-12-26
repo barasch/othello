@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test",
-    "check": "node --check site/js/app.js && node --check site/js/ai.worker.js && node --check site/js/openings.js && node --check site/js/play.js",
+    "check": "node --check site/js/app.js && node --check site/js/ai.worker.js && node --check site/js/openings.js && node --check site/js/play.js && node --check site/js/storage.js && node --check site/js/tree.js",
     "build": "node scripts/build.mjs"
   },
   "engines": {

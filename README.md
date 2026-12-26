@@ -2,7 +2,7 @@
 
 A small browser Othello game and analysis surface. It uses an 8×8 lattice rather than a rendered board, a device-local game record, and a computer player adapted from Roemer B. Lievaart’s 1987 IOCCC entry.
 
-The Play screen supports five computer difficulties (random, then engine levels 1, 4, 7, and 10) and lets the player choose Black, White, or a random color. A game can use the standard position or begin from a randomly selected XOT eight-move opening. Analysis can step through recorded and hypothetical lines, branch from earlier positions, show up to three principal variations, and calculate progressively through level 6 in this first build.
+The Play screen supports five computer difficulties (random, then engine levels 1, 4, 7, and 10) and lets the player choose Black, White, or a random color. A game can use the standard position or begin from a randomly selected XOT eight-move opening. The play menu can request a hint, undo a turn, and optionally show the last move or board coordinates. Analysis can step through recorded and hypothetical lines, branch from earlier positions, show up to three principal variations, and calculate progressively through level 6 in this first build.
 
 ## Run locally
 
@@ -35,7 +35,7 @@ The adaptation adds principal-variation output, a bounded transposition table, m
 
 ## Storage and privacy
 
-Settings, completed games, and analysis branches are stored only in the browser’s local storage. The site has no backend, account, analytics, cookies, advertising, or third-party requests. The bundled XOT list is loaded from the same site only when an XOT game starts.
+Settings, completed games, an in-progress game, and analysis branches are stored only in the browser’s local storage. The site has no backend, account, analytics, cookies, advertising, or third-party requests. The bundled XOT list is loaded from the same site only when an XOT game starts.
 
 ## License and notices
 
@@ -49,4 +49,4 @@ Analysis displays one net outcome advantage index throughout the game: `100 × (
 
 ## Interface
 
-Restart replays the same opening and assigned side at the same difficulty. Forced computer passes display for one second; human passes wait for the centered Pass control. The Appearance submenu offers system, light, and dark themes. Tiles remain Black and White in every theme.
+Restart replays the same opening and assigned side at the same difficulty. Forced computer passes display for one second; human passes wait for the centered Pass control. Hint, undo, last-move highlighting, and coordinates are available from the play menu and stay off the bare board until requested. Arrow keys move a board cursor, and Enter or Space plays the focused square. The Appearance submenu offers system, light, and dark themes. Tiles remain Black and White in every theme.

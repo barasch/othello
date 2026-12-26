@@ -1,4 +1,4 @@
-import { BLACK, PASS, coordinateOf, opponent } from "./rules.js";
+import { BLACK, PASS, coordinateOf, opponent } from "./rules.js?v=20261226";
 
 const EMPTY = 0, EDGE = 3, INF = 10000, WIN = 8000;
 const DIRECTIONS = [-1, -11, -10, -9, 1, 11, 10, 9];

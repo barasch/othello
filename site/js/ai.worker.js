@@ -1,4 +1,4 @@
-import { analyzePosition, chooseMove } from "./engine.js";
+import { analyzePosition, chooseMove } from "./engine.js?v=20261226";
 
 self.addEventListener("message", ({ data }) => {
   if (!data || !Array.isArray(data.board)) return;

@@ -4,6 +4,7 @@ import { BLACK, PASS, WHITE, legalMoves } from "../site/js/rules.js";
 import {
   COMPUTER_MOVE_DELAY_MS,
   lastPlacement,
+  movesAfterUndo,
   resolveTurnAfterPlacement,
 } from "../site/js/play.js";
 
@@ -41,4 +42,38 @@ test("a forced computer pass is recorded automatically", () => {
 test("the move marker ignores passes and computer pacing is one second", () => {
   assert.equal(lastPlacement([{ side: BLACK, move: 19 }, { side: WHITE, move: PASS }]), 19);
   assert.equal(COMPUTER_MOVE_DELAY_MS, 1_000);
+});
+
+test("undo rewinds a full human turn and keeps a White player's computer opening", () => {
+  const blackGame = [
+    { side: BLACK, move: 19 },
+    { side: WHITE, move: 18 },
+  ];
+  assert.deepEqual(movesAfterUndo(blackGame, BLACK, 0), []);
+  const whiteGame = [
+    { side: BLACK, move: 19 },
+    { side: WHITE, move: 18 },
+    { side: BLACK, move: 17 },
+  ];
+  assert.deepEqual(movesAfterUndo(whiteGame, WHITE, 0), [{ side: BLACK, move: 19 }]);
+  assert.equal(movesAfterUndo([{ side: BLACK, move: 19 }], WHITE, 0), null);
+});
+
+test("undo skips recorded passes and does not rewind into an XOT opening", () => {
+  const withPass = [
+    { side: BLACK, move: 19 },
+    { side: WHITE, move: 18 },
+    { side: BLACK, move: 17 },
+    { side: WHITE, move: PASS },
+  ];
+  assert.deepEqual(movesAfterUndo(withPass, BLACK, 0), [
+    { side: BLACK, move: 19 },
+    { side: WHITE, move: 18 },
+  ]);
+  const opening = [
+    { side: BLACK, move: 37 },
+    { side: WHITE, move: 26 },
+  ];
+  assert.equal(movesAfterUndo(opening, BLACK, 2), null);
+  assert.deepEqual(movesAfterUndo([...opening, { side: BLACK, move: 19 }, { side: WHITE, move: 44 }], BLACK, 2), opening);
 });

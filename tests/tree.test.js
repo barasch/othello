@@ -5,6 +5,7 @@ import {
   addVariation,
   createAnalysisTree,
   navigateTree,
+  normalizeTree,
   pathToNode,
   positionAtNode,
   selectNode,
@@ -51,4 +52,38 @@ test("navigation follows parents and preferred children", () => {
   assert.equal(pathToNode(tree).length, 2);
   navigateTree(tree, "previous");
   assert.equal(pathToNode(tree).length, 1);
+});
+
+test("normalizeTree drops illegal saved moves instead of throwing during replay", () => {
+  const tree = createAnalysisTree(playedGame);
+  const first = tree.nodes.root.preferredChildId;
+  tree.nodes[first].children.push("corrupt");
+  tree.nodes.corrupt = {
+    id: "corrupt",
+    parentId: first,
+    move: 0,
+    side: WHITE,
+    children: [],
+    preferredChildId: null,
+    source: "analysis",
+  };
+  tree.currentNodeId = "corrupt";
+  const normalized = normalizeTree(tree);
+  assert.ok(normalized);
+  assert.equal(normalized.nodes.corrupt, undefined);
+  assert.ok(normalized.nodes[normalized.currentNodeId]);
+  assert.doesNotThrow(() => positionAtNode(normalized));
+  assert.equal(pathToNode(normalized).length, 2);
+});
+
+test("createAnalysisTree keeps the legal prefix of a damaged game record", () => {
+  const tree = createAnalysisTree({
+    id: "damaged",
+    moves: [
+      { side: BLACK, move: 19 },
+      { side: WHITE, move: 0 },
+    ],
+  });
+  assert.equal(pathToNode(tree).length, 1);
+  assert.doesNotThrow(() => positionAtNode(tree));
 });
