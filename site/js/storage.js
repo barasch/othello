@@ -1,5 +1,5 @@
-import { BLACK, WHITE, PASS } from "./rules.js";
-import { normalizeTree } from "./tree.js";
+import { BLACK, WHITE, PASS, isTerminal, legalMoves, replayEvents } from "./rules.js?v=20261226";
+import { normalizeTree } from "./tree.js?v=20261226";
 
 const STORAGE_KEY = "sb.othello.v2";
 const MAX_GAMES = 50;
@@ -9,10 +9,17 @@ export const DEFAULT_STATE = Object.freeze({
   version: 2,
   theme: "system",
   activeTab: "play",
-  playSettings: { difficulty: 3, color: "random", opening: "standard" },
+  playSettings: {
+    difficulty: 3,
+    color: "random",
+    opening: "standard",
+    showLastMove: false,
+    showCoordinates: false,
+  },
   analysisSettings: { level: 4, lines: 1 },
   games: [],
   analyses: [],
+  activeGame: null,
 });
 
 function integerBetween(value, minimum, maximum, fallback) {
@@ -26,6 +33,22 @@ function normalizeMove(event) {
   const move = Number(event.move);
   if (!Number.isInteger(move) || move < 0 || move >= 64) return null;
   return { side: event.side, move };
+}
+
+function normalizeMoves(value) {
+  if (!Array.isArray(value)) return null;
+  const moves = [];
+  for (const event of value) {
+    const normalized = normalizeMove(event);
+    if (!normalized) return null;
+    moves.push(normalized);
+  }
+  try {
+    replayEvents(moves);
+  } catch {
+    return null;
+  }
+  return moves;
 }
 
 function normalizeOpeningSequence(value) {
@@ -53,6 +76,28 @@ function normalizeGame(game) {
   };
 }
 
+function normalizeActiveGame(game) {
+  if (!game || typeof game !== "object") return null;
+  const moves = normalizeMoves(game.moves);
+  if (!moves) return null;
+  const { board, side } = replayEvents(moves);
+  if (isTerminal(board)) return null;
+  const humanColor = game.humanColor === WHITE ? WHITE : BLACK;
+  const opening = game.opening === "xot" ? "xot" : "standard";
+  const openingLength = integerBetween(game.openingLength, 0, moves.length, 0);
+  return {
+    humanColor,
+    difficulty: integerBetween(game.difficulty, 1, 5, DEFAULT_STATE.playSettings.difficulty),
+    opening,
+    openingSequence: opening === "xot" ? normalizeOpeningSequence(game.openingSequence) : null,
+    openingLength,
+    moves,
+    startedAt: String(game.startedAt || new Date().toISOString()),
+    side,
+    mustPass: side === humanColor && legalMoves(board, humanColor).length === 0,
+  };
+}
+
 export function normalizeState(value) {
   const source = value && typeof value === "object" ? value : {};
   const color = ["black", "random", "white"].includes(source.playSettings?.color)
@@ -69,6 +114,8 @@ export function normalizeState(value) {
       difficulty: integerBetween(source.playSettings?.difficulty, 1, 5, DEFAULT_STATE.playSettings.difficulty),
       color,
       opening,
+      showLastMove: source.playSettings?.showLastMove === true,
+      showCoordinates: source.playSettings?.showCoordinates === true,
     },
     analysisSettings: {
       level: integerBetween(source.analysisSettings?.level, 1, 6, DEFAULT_STATE.analysisSettings.level),
@@ -76,6 +123,7 @@ export function normalizeState(value) {
     },
     games: games.slice(0, MAX_GAMES),
     analyses: analyses.slice(0, MAX_ANALYSES),
+    activeGame: normalizeActiveGame(source.activeGame),
   };
 }
 
@@ -101,6 +149,17 @@ export function storeGame(state, game) {
   state.games = [normalizeGame(game), ...state.games.filter((entry) => entry.id !== game.id)]
     .filter(Boolean)
     .slice(0, MAX_GAMES);
+  state.activeGame = null;
+  return saveState(state);
+}
+
+export function removeGame(state, id) {
+  state.games = state.games.filter((entry) => entry.id !== id);
+  return saveState(state);
+}
+
+export function storeActiveGame(state, game) {
+  state.activeGame = game;
   return saveState(state);
 }
 

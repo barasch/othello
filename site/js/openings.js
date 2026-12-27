@@ -5,7 +5,7 @@ import {
   advanceAfterMove,
   applyMove,
   initialBoard,
-} from "./rules.js";
+} from "./rules.js?v=20261226";
 
 const XOT_LINE = /^(?:[a-h][1-8]){8}$/;
 const OPENING_SEQUENCE = /^(?:[a-h][1-8]){1,8}$/;

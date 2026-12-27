@@ -10,19 +10,22 @@ import {
   isTerminal,
   legalMoves,
   opponent,
+  replayEvents,
   resultText,
   sideName,
-} from "./rules.js";
-import { outcomeIndex, formatAdvantage } from "./calibration.js";
-import { formatLine } from "./engine.js";
-import { parseXotList, prepareXotOpening } from "./openings.js";
+} from "./rules.js?v=20261226";
+import { outcomeIndex, formatAdvantage } from "./calibration.js?v=20261226";
+import { formatLine } from "./engine.js?v=20261226";
+import { parseXotList, prepareXotOpening } from "./openings.js?v=20261226";
 import {
   COMPUTER_MOVE_DELAY_MS,
+  HINT_LEVEL,
   engineLevel,
   randomLegalMove,
   lastPlacement,
+  movesAfterUndo,
   resolveTurnAfterPlacement,
-} from "./play.js";
+} from "./play.js?v=20261226";
 import {
   addVariation,
   createAnalysisTree,
@@ -30,17 +33,21 @@ import {
   pathToNode,
   positionAtNode,
   selectNode,
-} from "./tree.js";
+} from "./tree.js?v=20261226";
 import {
   analysisForGame,
   gameById,
   loadState,
   recentGames,
+  removeGame,
   saveState,
+  storeActiveGame,
   storeAnalysis,
   storeGame,
-} from "./storage.js";
+} from "./storage.js?v=20261226";
 
+const ASSET_VERSION = "20261226";
+const WORKER_RETRY_LIMIT = 2;
 const app = document.querySelector("#app");
 const liveRegion = document.querySelector("#live-region");
 const prefersDark = matchMedia("(prefers-color-scheme: dark)");
@@ -59,6 +66,12 @@ let requestSerial = 0;
 let startingGame = false;
 let startError = "";
 let xotOpeningsPromise = null;
+let workerFailures = 0;
+let computerFailed = false;
+let analysisFailed = false;
+let hintPending = false;
+let keyboardCursorActive = false;
+let animatePlacement = false;
 
 function escapeHtml(value) {
   return String(value)
@@ -78,6 +91,12 @@ function announce(message) {
   requestAnimationFrame(() => { liveRegion.textContent = message; });
 }
 
+function assetUrl(path) {
+  const url = new URL(path, import.meta.url);
+  url.searchParams.set("v", ASSET_VERSION);
+  return url;
+}
+
 function applyTheme() {
   if (persisted.theme === "system") delete document.documentElement.dataset.theme;
   else document.documentElement.dataset.theme = persisted.theme;
@@ -90,6 +109,22 @@ function persist() {
   applyTheme();
 }
 
+function persistActiveGame() {
+  if (!game || game.completed) {
+    persisted = storeActiveGame(persisted, null);
+    return;
+  }
+  persisted = storeActiveGame(persisted, {
+    humanColor: game.humanColor,
+    difficulty: game.difficulty,
+    opening: game.opening,
+    openingSequence: game.openingSequence,
+    openingLength: game.openingLength,
+    moves: game.moves.slice(),
+    startedAt: game.startedAt,
+  });
+}
+
 function stopWorker() {
   if (passTimer !== null) { clearTimeout(passTimer); passTimer = null; }
   if (computerMoveTimer !== null) {
@@ -99,6 +134,7 @@ function stopWorker() {
   worker?.terminate();
   worker = null;
   requestSerial += 1;
+  hintPending = false;
 }
 
 function randomIndex(length) {
@@ -125,7 +161,7 @@ function selectedPlayerColor() {
 
 function loadXotOpenings() {
   if (!xotOpeningsPromise) {
-    const url = new URL("../data/openingslarge.txt", import.meta.url);
+    const url = assetUrl("../data/openingslarge.txt");
     xotOpeningsPromise = fetch(url)
       .then((response) => {
         if (!response.ok) throw new Error(`Opening list returned ${response.status}`);
@@ -270,6 +306,16 @@ function latticeSvg() {
     </svg>`;
 }
 
+function coordinatesMarkup() {
+  const files = Array.from({ length: 8 }, (_, i) => `<span>${String.fromCharCode(65 + i)}</span>`).join("");
+  const ranks = Array.from({ length: 8 }, (_, i) => `<span>${i + 1}</span>`).join("");
+  return `
+    <div class="board-coords" aria-hidden="true">
+      <div class="coord-files">${files}</div>
+      <div class="coord-ranks">${ranks}</div>
+    </div>`;
+}
+
 function boardMarkup({
   board,
   legal = [],
@@ -280,25 +326,34 @@ function boardMarkup({
   forcedPass = false,
   passing = false,
   previewSide = BLACK,
+  keyboard = false,
+  cursor = 0,
+  coordinates = false,
 }) {
-  const legalSet = new Set(legal.map(({ move }) => move));
+  const legalSet = new Set(legal.map((entry) => (typeof entry === "number" ? entry : entry.move)));
   const changedSet = new Set(changed);
+  const squares = board.map((square, index) => {
+    const isLegal = legalSet.has(index);
+    const label = `${coordinateOf(index)}, ${square ? sideName(square) : isLegal ? "legal move" : "empty"}`;
+    const tabIndex = keyboard ? (index === cursor ? "0" : "-1") : (isLegal ? "0" : "-1");
+    const disabled = keyboard ? "" : (isLegal ? "" : "disabled");
+    return `
+      <button type="button" class="square${isLegal ? " legal" : ""}${bestMove === index ? " best" : ""}${keyboard && index === cursor ? " cursor" : ""}" aria-label="${label}" data-action="${action}" data-move="${index}" tabindex="${tabIndex}" ${disabled} ${keyboard && !isLegal ? 'aria-disabled="true"' : ""}>
+        ${square ? `<span class="disc ${square === BLACK ? "black" : "white"}${changedSet.has(index) ? " changed" : ""}" aria-hidden="true"></span>` : ""}
+        ${isLegal ? '<span class="legal-marker" aria-hidden="true"></span><span class="hover-disc" aria-hidden="true"></span>' : ""}
+        ${bestMove === index ? '<span class="best-marker" aria-hidden="true"></span>' : ""}
+        ${lastMove === index ? '<span class="last-move-marker" aria-hidden="true"></span>' : ""}
+      </button>`;
+  }).join("");
   return `
-    <div class="board" data-preview-color="${previewSide === BLACK ? "black" : "white"}" role="group" aria-label="Othello position">
-      ${latticeSvg()}
-      ${board.map((square, index) => {
-        const isLegal = legalSet.has(index);
-        const label = `${coordinateOf(index)}, ${square ? sideName(square) : isLegal ? "legal move" : "empty"}`;
-        return `
-          <button type="button" class="square${isLegal ? " legal" : ""}${bestMove === index ? " best" : ""}" aria-label="${label}" data-action="${action}" data-move="${index}" ${isLegal ? "" : "disabled"}>
-            ${square ? `<span class="disc ${square === BLACK ? "black" : "white"}${changedSet.has(index) ? " changed" : ""}" aria-hidden="true"></span>` : ""}
-            ${isLegal ? '<span class="legal-marker" aria-hidden="true"></span><span class="hover-disc" aria-hidden="true"></span>' : ""}
-            ${bestMove === index ? '<span class="best-marker" aria-hidden="true"></span>' : ""}
-            ${lastMove === index ? '<span class="last-move-marker" aria-hidden="true"></span>' : ""}
-          </button>`;
-      }).join("")}
-      ${passing ? '<span class="pass-button computer-pass" role="status">Computer passes</span>' : ""}
-      ${forcedPass ? '<button type="button" class="pass-button" data-action="pass">Pass</button>' : ""}
+    <div class="board-shell${coordinates ? " with-coords" : ""}">
+      ${coordinates ? coordinatesMarkup() : ""}
+      <div class="board" data-preview-color="${previewSide === BLACK ? "black" : "white"}" role="${keyboard ? "grid" : "group"}" aria-label="Othello position">
+        ${latticeSvg()}
+        ${squares}
+        ${passing ? '<span class="pass-button computer-pass" role="status">Computer passes</span>' : ""}
+        ${forcedPass ? '<button type="button" class="pass-button" data-action="pass">Pass</button>' : ""}
+      </div>
     </div>`;
 }
 
@@ -319,7 +374,25 @@ function occupancyMarkup(board) {
   </div>`;
 }
 
+function canHint() {
+  return Boolean(
+    game
+    && screen === "play"
+    && !game.completed
+    && !game.thinking
+    && !game.passing
+    && !hintPending
+    && game.side === game.humanColor,
+  );
+}
+
+function canUndo() {
+  return Boolean(game && screen === "play" && movesAfterUndo(game.moves, game.humanColor, game.openingLength));
+}
+
 function menuMarkup(mode) {
+  const hintDisabled = mode === "play" && !canHint();
+  const undoDisabled = mode === "play" && !canUndo();
   return `<button type="button" class="menu-button" data-action="toggle-menu" aria-label="Menu" aria-expanded="${menuOpen}" aria-controls="game-menu">
       <span aria-hidden="true"></span><span aria-hidden="true"></span><span aria-hidden="true"></span>
     </button>
@@ -330,6 +403,13 @@ function menuMarkup(mode) {
           ${["light", "system", "dark"].map((theme) => `<button type="button" data-action="theme" data-theme="${theme}" aria-pressed="${persisted.theme === theme}">${theme[0].toUpperCase() + theme.slice(1)}</button>`).join("")}
         </div></fieldset>
       ` : `
+        ${mode === "play" ? `
+          <button type="button" data-action="hint" ${hintDisabled ? "disabled" : ""}>Hint</button>
+          <button type="button" data-action="undo" ${undoDisabled ? "disabled" : ""}>Undo</button>
+          ${computerFailed ? '<button type="button" data-action="retry-computer">Retry computer move</button>' : ""}
+          <button type="button" data-action="toggle-last-move" aria-pressed="${persisted.playSettings.showLastMove}">Last move</button>
+          <button type="button" data-action="toggle-coordinates" aria-pressed="${persisted.playSettings.showCoordinates}">Coordinates</button>
+        ` : `${analysisFailed ? '<button type="button" data-action="retry-analysis">Retry analysis</button>' : ""}`}
         <button type="button" data-action="rules">Rules, strategy, &amp; engine</button>
         <button type="button" data-action="appearance">Appearance</button>
         ${mode === "play" ? '<button type="button" data-action="restart">Restart game</button>' : '<button type="button" data-action="new-analysis">New analysis</button>'}
@@ -353,12 +433,16 @@ function playFooterMarkup() {
     </footer>`;
 }
 
+function resultDialogOpen() {
+  return Boolean(game?.completed && game.record && game.resultOpen);
+}
+
 function resultDialog() {
-  if (!game?.completed || !game.record) return "";
+  if (!resultDialogOpen()) return "";
   const { black, white } = game.record.counts;
   return `
     <div class="modal-backdrop">
-      <section class="result-dialog" role="dialog" aria-modal="true" aria-labelledby="result-title">
+      <section class="result-dialog" role="dialog" aria-modal="true" aria-labelledby="result-title" tabindex="-1">
         <p class="eyebrow">Game over</p>
         <h2 id="result-title">${resultText(game.board, game.humanColor)}</h2>
         <p class="final-score"><span>Black ${black}</span><span>White ${white}</span></p>
@@ -370,13 +454,24 @@ function resultDialog() {
     </div>`;
 }
 
+function defaultCursor(legal) {
+  if (Number.isInteger(game?.cursor) && game.cursor >= 0 && game.cursor < 64) return game.cursor;
+  return legal[0]?.move ?? 0;
+}
+
 function renderPlay() {
   const humanTurn = !game.completed && !game.thinking && !game.passing && game.side === game.humanColor;
   const forcedPass = humanTurn && game.mustPass;
   const legal = humanTurn && !forcedPass ? legalMoves(game.board, game.side) : [];
+  const cursor = defaultCursor(legal);
+  game.cursor = cursor;
+  const changed = animatePlacement ? game.changed : [];
+  animatePlacement = false;
+  const hintMove = Number.isInteger(game.hintMove) ? game.hintMove : null;
+  const restoreKeyboard = keyboardCursorActive;
   app.innerHTML = `
     <main class="game-screen${game.thinking ? " thinking" : ""}">
-      <div class="play-frame">
+      <div class="play-frame"${resultDialogOpen() ? " inert" : ""}>
         ${playHeaderMarkup()}
         <div class="play-surface">
           ${occupancyMarkup(game.board)}
@@ -384,17 +479,82 @@ function renderPlay() {
             board: game.board,
             legal,
             action: "play-move",
-            changed: game.changed,
-            lastMove: game.lastMove,
+            bestMove: hintMove,
+            changed,
+            lastMove: persisted.playSettings.showLastMove ? game.lastMove : null,
             forcedPass,
             passing: game.passing,
             previewSide: game.humanColor,
+            keyboard: true,
+            cursor,
+            coordinates: persisted.playSettings.showCoordinates,
           })}
         </div>
         ${playFooterMarkup()}
       </div>
       ${resultDialog()}
     </main>`;
+  if (resultDialogOpen()) {
+    requestAnimationFrame(() => document.querySelector('[data-action="analyze-finished"]')?.focus());
+  } else if (restoreKeyboard) {
+    document.querySelector(`.square[data-move="${cursor}"]`)?.focus();
+  }
+}
+
+function hydrateGame(partial) {
+  const replayed = replayEvents(partial.moves);
+  const completed = Boolean(partial.completed);
+  const mustPass = !completed
+    && replayed.side === partial.humanColor
+    && legalMoves(replayed.board, partial.humanColor).length === 0;
+  return {
+    board: replayed.board,
+    side: replayed.side,
+    humanColor: partial.humanColor,
+    difficulty: partial.difficulty,
+    opening: partial.opening,
+    openingSequence: partial.openingSequence,
+    openingLength: partial.openingLength ?? 0,
+    moves: partial.moves.slice(),
+    startedAt: partial.startedAt,
+    thinking: false,
+    passing: false,
+    mustPass,
+    completed,
+    changed: [],
+    lastMove: lastPlacement(partial.moves),
+    record: partial.record ?? null,
+    resultOpen: Boolean(partial.resultOpen),
+    hintMove: null,
+    cursor: 0,
+  };
+}
+
+function resumeTurn() {
+  if (!game || game.completed) return;
+  if (game.mustPass) {
+    announce("You have no legal move. Pass to continue.");
+    requestAnimationFrame(() => document.querySelector('[data-action="pass"]')?.focus());
+    return;
+  }
+  if (game.side !== game.humanColor) beginComputerMove();
+}
+
+function restoreActiveGame() {
+  const saved = persisted.activeGame;
+  if (!saved) return false;
+  try {
+    game = hydrateGame(saved);
+  } catch {
+    persisted = storeActiveGame(persisted, null);
+    return false;
+  }
+  screen = "play";
+  menuOpen = false;
+  renderPlay();
+  announce(`Restored game. You are ${sideName(game.humanColor)}.`);
+  resumeTurn();
+  return true;
 }
 
 async function beginGame(restart = false) {
@@ -406,6 +566,8 @@ async function beginGame(restart = false) {
   const opening = previous?.opening ?? persisted.playSettings.opening;
   startingGame = true;
   startError = "";
+  computerFailed = false;
+  workerFailures = 0;
   if (!previous) renderStart();
 
   let position = { board: initialBoard(), side: BLACK, events: [], sequence: null };
@@ -423,29 +585,22 @@ async function beginGame(restart = false) {
     return;
   }
 
-  game = {
-    board: position.board,
-    side: position.side,
+  game = hydrateGame({
     humanColor,
     difficulty,
     opening,
     openingSequence: position.sequence,
+    openingLength: position.events.length,
     moves: position.events,
     startedAt: new Date().toISOString(),
-    thinking: false,
-    passing: false,
-    mustPass: false,
-    completed: false,
-    changed: [],
-    lastMove: lastPlacement(position.events),
-    record: null,
-  };
+  });
   startingGame = false;
   screen = "play";
   menuOpen = false;
+  persistActiveGame();
   renderPlay();
   announce(`New ${opening === "xot" ? "XOT " : ""}game. You are ${sideName(humanColor)}.`);
-  if (game.side !== humanColor) beginComputerMove();
+  resumeTurn();
 }
 
 function finishGame() {
@@ -467,12 +622,18 @@ function finishGame() {
   game.completed = true;
   game.thinking = false;
   game.mustPass = false;
+  game.hintMove = null;
   game.record = record;
+  game.resultOpen = true;
   persisted = storeGame(persisted, record);
   stopWorker();
   renderPlay();
   announce(`Game over. ${resultText(game.board, game.humanColor)}. Black ${counts.black}, White ${counts.white}.`);
-  requestAnimationFrame(() => document.querySelector('[data-action="analyze-finished"]')?.focus());
+}
+
+function clearHint() {
+  if (game) game.hintMove = null;
+  hintPending = false;
 }
 
 function performGameMove(move, side) {
@@ -480,63 +641,100 @@ function performGameMove(move, side) {
   const flips = flipsForMove(game.board, move, side);
   const next = applyMove(game.board, move, side);
   if (!next) return;
+  stopWorker();
+  clearHint();
+  computerFailed = false;
   game.board = next;
   game.moves.push({ side, move });
   game.changed = [move, ...flips];
   game.lastMove = move;
+  game.cursor = move;
   const turn = resolveTurnAfterPlacement(game.board, side, game.humanColor);
   game.side = turn.nextSide;
   game.mustPass = turn.humanMustPass;
   if (turn.automaticPass) game.moves.push(turn.automaticPass);
+  persistActiveGame();
   if (turn.gameOver) {
+    animatePlacement = true;
     finishGame();
     return;
   }
-  renderPlay();
   if (turn.humanMustPass) {
+    animatePlacement = true;
+    renderPlay();
     announce("You have no legal move. Pass to continue.");
     requestAnimationFrame(() => document.querySelector('[data-action="pass"]')?.focus());
     return;
   }
-  if (turn.automaticPass) { showComputerPass(); return; }
-  if (game.side !== game.humanColor) beginComputerMove();
+  if (turn.automaticPass) {
+    game.passing = true;
+    animatePlacement = true;
+    renderPlay();
+    announce("The computer has no legal move and passes.");
+    scheduleComputerPassEnd();
+    return;
+  }
+  if (game.side !== game.humanColor) {
+    game.thinking = true;
+    animatePlacement = true;
+    renderPlay();
+    beginComputerMove({ render: false });
+    return;
+  }
+  animatePlacement = true;
+  renderPlay();
 }
 
 function performHumanPass() {
   if (!game || game.completed || game.thinking || !game.mustPass || game.side !== game.humanColor) return;
   if (legalMoves(game.board, game.humanColor).length) return;
+  clearHint();
   game.moves.push({ side: game.humanColor, move: PASS });
   game.mustPass = false;
   game.side = opponent(game.humanColor);
+  persistActiveGame();
   renderPlay();
   announce("You pass. The computer is calculating.");
   beginComputerMove();
+}
+
+function scheduleComputerPassEnd() {
+  const current = game;
+  passTimer = setTimeout(() => {
+    passTimer = null;
+    if (game !== current || screen !== "play") return;
+    game.passing = false;
+    persistActiveGame();
+    renderPlay();
+  }, COMPUTER_MOVE_DELAY_MS);
 }
 
 function showComputerPass() {
   game.passing = true;
   renderPlay();
   announce("The computer has no legal move and passes.");
-  const current = game;
-  passTimer = setTimeout(() => {
-    passTimer = null;
-    if (game !== current || screen !== "play") return;
-    game.passing = false;
-    renderPlay();
-  }, COMPUTER_MOVE_DELAY_MS);
+  scheduleComputerPassEnd();
 }
 
-function beginComputerMove() {
+function retryComputerMove() {
+  computerFailed = false;
+  workerFailures = 0;
+  beginComputerMove();
+}
+
+function beginComputerMove({ render = true } = {}) {
   if (!game || game.completed || game.side === game.humanColor) return;
   stopWorker();
   game.thinking = true;
-  renderPlay();
+  computerFailed = false;
+  if (render) renderPlay();
   announce(`${sideName(game.side)} is calculating.`);
   const requestId = ++requestSerial, side = game.side;
   const earliestMoveAt = performance.now() + COMPUTER_MOVE_DELAY_MS;
   const accept = (move) => {
     if (requestId !== requestSerial || screen !== "play" || !game) return;
     worker?.terminate(); worker = null;
+    workerFailures = 0;
     const apply = () => {
       computerMoveTimer = null;
       if (requestId !== requestSerial || screen !== "play" || !game) return;
@@ -544,6 +742,7 @@ function beginComputerMove() {
       if (move === PASS) {
         game.moves.push({ side, move: PASS });
         game.side = opponent(side); game.mustPass = false;
+        persistActiveGame();
         if (isTerminal(game.board)) finishGame(); else showComputerPass();
       } else performGameMove(move, side);
     };
@@ -551,17 +750,103 @@ function beginComputerMove() {
   };
   const level = engineLevel(game.difficulty);
   if (level === null) { accept(randomLegalMove(legalMoves(game.board, side))); return; }
-  worker = new Worker(new URL("./ai.worker.js", import.meta.url), { type: "module" });
+  worker = new Worker(assetUrl("./ai.worker.js"), { type: "module" });
   worker.addEventListener("message", ({ data }) => {
     if (data?.type === "move" && data.requestId === requestId) accept(data.result.move);
   });
   worker.addEventListener("error", () => {
-    stopWorker();
-    if (!game || screen !== "play") return;
-    game.thinking = false; renderPlay();
-    announce("The computer could not finish that calculation. Restart the game to try again.");
+    if (requestId !== requestSerial || !game || screen !== "play") return;
+    worker?.terminate();
+    worker = null;
+    if (workerFailures < WORKER_RETRY_LIMIT) {
+      workerFailures += 1;
+      announce("The computer calculation was interrupted. Trying again.");
+      beginComputerMove();
+      return;
+    }
+    workerFailures = 0;
+    game.thinking = false;
+    computerFailed = true;
+    renderPlay();
+    announce("The computer could not finish that calculation. Retry the move from the menu.");
   });
   worker.postMessage({ type: "move", requestId, board: game.board, side, level });
+}
+
+function requestHint() {
+  if (!canHint()) return;
+  if (game.mustPass) {
+    game.hintMove = PASS;
+    renderPlay();
+    announce("Pass");
+    return;
+  }
+  stopWorker();
+  hintPending = true;
+  const requestId = ++requestSerial;
+  announce("Looking for a hint.");
+  worker = new Worker(assetUrl("./ai.worker.js"), { type: "module" });
+  worker.addEventListener("message", ({ data }) => {
+    if (data?.type !== "analysis" || data.requestId !== requestId || screen !== "play" || !game) return;
+    if (!data.complete) return;
+    hintPending = false;
+    workerFailures = 0;
+    const move = data.result?.lines?.[0]?.moves?.[0];
+    game.hintMove = move === PASS || !Number.isInteger(move) ? PASS : move;
+    worker?.terminate();
+    worker = null;
+    renderPlay();
+    announce(game.hintMove === PASS ? "Pass" : `Hint: ${coordinateOf(game.hintMove)}.`);
+  });
+  worker.addEventListener("error", () => {
+    if (requestId !== requestSerial || screen !== "play") return;
+    worker?.terminate();
+    worker = null;
+    if (workerFailures < WORKER_RETRY_LIMIT) {
+      workerFailures += 1;
+      hintPending = false;
+      announce("The hint calculation was interrupted. Trying again.");
+      requestHint();
+      return;
+    }
+    workerFailures = 0;
+    hintPending = false;
+    announce("The hint could not be calculated. Try again.");
+  });
+  worker.postMessage({
+    type: "analyze",
+    requestId,
+    board: game.board,
+    side: game.side,
+    maxLevel: HINT_LEVEL,
+    multiPv: 1,
+  });
+}
+
+function undoTurn() {
+  if (!game || screen !== "play") return;
+  const remaining = movesAfterUndo(game.moves, game.humanColor, game.openingLength);
+  if (!remaining) return;
+  stopWorker();
+  computerFailed = false;
+  workerFailures = 0;
+  if (game.completed && game.record) {
+    persisted = removeGame(persisted, game.record.id);
+  }
+  const snapshot = {
+    humanColor: game.humanColor,
+    difficulty: game.difficulty,
+    opening: game.opening,
+    openingSequence: game.openingSequence,
+    openingLength: game.openingLength,
+    moves: remaining,
+    startedAt: game.startedAt,
+  };
+  game = hydrateGame(snapshot);
+  persistActiveGame();
+  renderPlay();
+  announce("Undid the last turn.");
+  resumeTurn();
 }
 
 function showStart(tab = persisted.activeTab) {
@@ -573,6 +858,8 @@ function showStart(tab = persisted.activeTab) {
   menuOpen = false;
   startingGame = false;
   startError = "";
+  computerFailed = false;
+  analysisFailed = false;
   persisted.activeTab = tab;
   persist();
   renderStart();
@@ -583,6 +870,7 @@ function openAnalysis(gameRecord = null) {
   const saved = gameRecord ? analysisForGame(persisted, gameRecord.id) : null;
   analysisTree = saved ?? createAnalysisTree(gameRecord);
   analysisResult = null;
+  analysisFailed = false;
   screen = "analysis";
   menuOpen = false;
   persisted = storeAnalysis(persisted, analysisTree);
@@ -593,21 +881,55 @@ function openAnalysis(gameRecord = null) {
 function lineAdvantage(line, board) {
   return outcomeIndex(line, countDiscs(board).empty, analysisResult?.level ?? 1);
 }
+
+function provenLabel(line) {
+  if (!line?.solved) return "estimate";
+  if (line.score > 0) return "proven win for Black";
+  if (line.score < 0) return "proven win for White";
+  return "proven draw";
+}
+
+function analysisTurnHeader(board, side) {
+  if (isTerminal(board)) return "Game over";
+  if (!legalMoves(board, side).length) {
+    return `${sideName(side)} to move · no legal move, ${sideName(side)} passes`;
+  }
+  return `${sideName(side)} to move`;
+}
+
 function analysisHeader(board) {
   const terminal = isTerminal(board);
-  if (!terminal && !analysisResult) return `<div class="analysis-value pending"><strong>Calculating</strong><span>through level ${persisted.analysisSettings.level}</span></div>`;
-  const c = countDiscs(board);
-  const index = terminal ? Math.sign(c.black - c.white) * 100 : lineAdvantage(analysisResult.lines[0], board);
+  const target = persisted.analysisSettings.level;
+  if (terminal) {
+    const counts = countDiscs(board);
+    const index = Math.sign(counts.black - counts.white) * 100;
+    return `<div class="analysis-value terminal">
+      <strong>${formatAdvantage(index)}</strong>
+      <span>Net outcome advantage · <a href="rules.html#evaluation" target="_blank" rel="noopener">How this is measured</a></span>
+      <small>Final result</small>
+    </div>`;
+  }
+  if (!analysisResult) {
+    return `<div class="analysis-value pending">
+      <strong>Calculating</strong>
+      <span>Net outcome advantage · <a href="rules.html#evaluation" target="_blank" rel="noopener">How this is measured</a></span>
+      <small>Calculating · through search level ${target}</small>
+    </div>`;
+  }
+  const line = analysisResult.lines[0];
+  const index = lineAdvantage(line, board);
   return `<div class="analysis-value">
       <strong>${formatAdvantage(index)}</strong>
-      <span><a href="rules.html#evaluation" target="_blank" rel="noopener">Net outcome advantage</a></span>
-      ${terminal ? '<small>Completed position</small>' : `<small>Level ${analysisResult.level} of ${persisted.analysisSettings.level} · ${analysisResult.nodes.toLocaleString()} nodes · ${Math.round(analysisResult.elapsedMs).toLocaleString()} ms</small>`}
+      <span>Net outcome advantage · <a href="rules.html#evaluation" target="_blank" rel="noopener">How this is measured</a></span>
+      <small>Search level ${analysisResult.level} of ${target} · ${provenLabel(line)}</small>
     </div>`;
 }
+
 function calculatedLines() {
   if (!analysisResult?.lines?.length) return '<p class="empty-state compact">No calculated line yet.</p>';
   const { board } = positionAtNode(analysisTree);
-  return `<ol class="calculated-lines">${analysisResult.lines.map((line) => `<li><span class="line-score">${formatAdvantage(lineAdvantage(line, board))}</span><span>${escapeHtml(formatLine(line.moves)) || "—"}</span></li>`).join("")}</ol>`;
+  return `<ol class="calculated-lines">${analysisResult.lines.map((line) => `<li><span class="line-score">${formatAdvantage(lineAdvantage(line, board))}</span><span>${escapeHtml(formatLine(line.moves)) || "—"}</span></li>`).join("")}</ol>
+    <p class="line-note">The ring on the board marks the first move of the best line.</p>`;
 }
 
 function moveScoreMarkup() {
@@ -639,6 +961,7 @@ function renderAnalysis() {
   const { board, side } = positionAtNode(analysisTree);
   const legal = isTerminal(board) ? [] : legalMoves(board, side);
   const bestMove = analysisResult?.lines?.[0]?.moves?.[0];
+  const lineCount = persisted.analysisSettings.lines;
   app.innerHTML = `
     <main class="analysis-screen">
       <div class="analysis-identity"><a class="global-home-mark" href="https://barasch.github.io/index/" aria-label="SB home"><img src="assets/sb-mark.png" width="26" height="26" alt=""></a><button type="button" class="local-home" data-action="start-screen">Othello</button></div>
@@ -653,11 +976,11 @@ function renderAnalysis() {
         </div>
         <aside class="analysis-panel" aria-label="Position analysis">
           <header>
-            <p class="eyebrow">${sideName(side)} to move</p>
+            <p class="eyebrow">${analysisTurnHeader(board, side)}</p>
             ${analysisHeader(board)}
           </header>
           <section class="panel-section" aria-labelledby="line-title">
-            <h2 id="line-title">Calculated line</h2>
+            <h2 id="line-title">${lineCount === 1 ? "Best line" : "Best lines"}</h2>
             ${calculatedLines()}
           </section>
           <section class="panel-section tree-section" aria-labelledby="tree-title">
@@ -677,22 +1000,35 @@ function requestAnalysis() {
   stopWorker();
   const { board, side } = positionAtNode(analysisTree);
   analysisResult = null;
+  analysisFailed = false;
   if (isTerminal(board)) {
     renderAnalysis();
     return;
   }
   renderAnalysis();
   const requestId = ++requestSerial;
-  worker = new Worker(new URL("./ai.worker.js", import.meta.url), { type: "module" });
+  worker = new Worker(assetUrl("./ai.worker.js"), { type: "module" });
   worker.addEventListener("message", ({ data }) => {
     if (data?.type !== "analysis" || data.requestId !== requestId || screen !== "analysis") return;
     analysisResult = data.result;
+    workerFailures = 0;
     renderAnalysis();
     if (data.complete) stopWorker();
   });
   worker.addEventListener("error", () => {
-    stopWorker();
-    if (screen === "analysis") announce("The analysis calculation stopped unexpectedly.");
+    if (requestId !== requestSerial || screen !== "analysis") return;
+    worker?.terminate();
+    worker = null;
+    if (workerFailures < WORKER_RETRY_LIMIT) {
+      workerFailures += 1;
+      announce("The analysis calculation was interrupted. Trying again.");
+      requestAnalysis();
+      return;
+    }
+    workerFailures = 0;
+    analysisFailed = true;
+    renderAnalysis();
+    announce("The analysis calculation stopped unexpectedly. Retry from the menu.");
   });
   worker.postMessage({
     type: "analyze",
@@ -702,6 +1038,50 @@ function requestAnalysis() {
     maxLevel: persisted.analysisSettings.level,
     multiPv: persisted.analysisSettings.lines,
   });
+}
+
+function closeResultDialog() {
+  if (!resultDialogOpen()) return;
+  game.resultOpen = false;
+  renderPlay();
+  document.querySelector(".menu-button")?.focus();
+}
+
+function focusableDialogControls() {
+  return [...document.querySelectorAll(".result-dialog button, .result-dialog [href], .result-dialog [tabindex]:not([tabindex='-1'])")];
+}
+
+function trapDialogFocus(event) {
+  if (!resultDialogOpen() || event.key !== "Tab") return false;
+  const controls = focusableDialogControls();
+  if (!controls.length) return false;
+  const first = controls[0];
+  const last = controls.at(-1);
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+    return true;
+  }
+  if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+    return true;
+  }
+  if (!controls.includes(document.activeElement)) {
+    event.preventDefault();
+    first.focus();
+    return true;
+  }
+  return false;
+}
+
+function moveCursor(dx, dy) {
+  if (!game || screen !== "play") return;
+  const column = Math.max(0, Math.min(7, (game.cursor % 8) + dx));
+  const row = Math.max(0, Math.min(7, Math.floor(game.cursor / 8) + dy));
+  game.cursor = row * 8 + column;
+  keyboardCursorActive = true;
+  renderPlay();
 }
 
 app.addEventListener("input", (event) => {
@@ -739,6 +1119,7 @@ app.addEventListener("click", (event) => {
     if (record) openAnalysis(record);
   }
   if (action === "play-move" && game && !game.thinking && !game.passing && game.side === game.humanColor) {
+    game.cursor = Number(control.dataset.move);
     performGameMove(Number(control.dataset.move), game.humanColor);
   }
   if (action === "pass") performHumanPass();
@@ -761,6 +1142,28 @@ app.addEventListener("click", (event) => {
   if (action === "restart") void beginGame(true);
   if (action === "start-screen") showStart(screen === "analysis" ? "analysis" : "play");
   if (action === "analyze-finished" && game?.record) openAnalysis(game.record);
+  if (action === "hint") {
+    menuOpen = false;
+    requestHint();
+  }
+  if (action === "undo") {
+    menuOpen = false;
+    undoTurn();
+  }
+  if (action === "retry-computer") retryComputerMove();
+  if (action === "retry-analysis") requestAnalysis();
+  if (action === "toggle-last-move") {
+    persisted.playSettings.showLastMove = !persisted.playSettings.showLastMove;
+    persist();
+    menuOpen = false;
+    renderPlay();
+  }
+  if (action === "toggle-coordinates") {
+    persisted.playSettings.showCoordinates = !persisted.playSettings.showCoordinates;
+    persist();
+    menuOpen = false;
+    renderPlay();
+  }
   if (action === "analysis-move" && analysisTree) {
     try {
       addVariation(analysisTree, Number(control.dataset.move));
@@ -782,11 +1185,54 @@ app.addEventListener("click", (event) => {
 });
 
 document.addEventListener("keydown", (event) => {
+  if (resultDialogOpen()) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeResultDialog();
+      return;
+    }
+    if (trapDialogFocus(event)) return;
+  }
   if (event.key === "Escape" && menuOpen) {
     menuOpen = false;
     screen === "play" ? renderPlay() : renderAnalysis();
     document.querySelector(".menu-button")?.focus();
     return;
+  }
+  if (screen === "play" && game && !menuOpen && !resultDialogOpen()) {
+    const key = event.key;
+    if ((event.metaKey || event.ctrlKey) && key.toLowerCase() === "z" && !event.shiftKey) {
+      event.preventDefault();
+      undoTurn();
+      return;
+    }
+    if (!event.metaKey && !event.ctrlKey && !event.altKey && key.toLowerCase() === "u") {
+      event.preventDefault();
+      undoTurn();
+      return;
+    }
+    if (!event.metaKey && !event.ctrlKey && !event.altKey && key.toLowerCase() === "h") {
+      event.preventDefault();
+      requestHint();
+      return;
+    }
+    if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(key)) {
+      event.preventDefault();
+      if (key === "ArrowLeft") moveCursor(-1, 0);
+      if (key === "ArrowRight") moveCursor(1, 0);
+      if (key === "ArrowUp") moveCursor(0, -1);
+      if (key === "ArrowDown") moveCursor(0, 1);
+      return;
+    }
+    if (key === "Enter" || key === " ") {
+      const square = event.target.closest?.(".square");
+      if (!square && !keyboardCursorActive) return;
+      event.preventDefault();
+      if (game.mustPass) return;
+      const move = square ? Number(square.dataset.move) : game.cursor;
+      performGameMove(move, game.humanColor);
+      return;
+    }
   }
   if (screen !== "analysis" || event.target.matches("input, button, a")) return;
   if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) event.preventDefault();
@@ -804,4 +1250,4 @@ prefersDark.addEventListener("change", () => {
 });
 
 applyTheme();
-renderStart();
+if (!restoreActiveGame()) renderStart();

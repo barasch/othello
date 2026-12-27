@@ -1,4 +1,6 @@
 import {
+  BLACK,
+  WHITE,
   PASS,
   advanceAfterMove,
   applyMove,
@@ -6,7 +8,7 @@ import {
   legalMoves,
   opponent,
   replayEvents,
-} from "./rules.js";
+} from "./rules.js?v=20261226";
 
 function makeId(prefix = "node") {
   const random = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -25,6 +27,24 @@ function rootNode() {
   };
 }
 
+function legalPrefix(events) {
+  if (!Array.isArray(events) || !events.length) return [];
+  try {
+    replayEvents(events);
+    return events;
+  } catch {
+    for (let length = events.length - 1; length >= 0; length -= 1) {
+      try {
+        replayEvents(events, length);
+        return events.slice(0, length);
+      } catch {
+        // Keep shrinking until a legal prefix remains.
+      }
+    }
+    return [];
+  }
+}
+
 export function createAnalysisTree(game = null) {
   const tree = {
     id: game ? `game-${game.id}` : makeId("analysis"),
@@ -36,11 +56,11 @@ export function createAnalysisTree(game = null) {
     nodes: { root: rootNode() },
   };
 
-  if (!game?.moves?.length) return tree;
+  const moves = legalPrefix(game?.moves);
+  if (!moves.length) return tree;
 
-  replayEvents(game.moves);
   let parent = tree.nodes.root;
-  for (const event of game.moves) {
+  for (const event of moves) {
     const node = {
       id: makeId("played"),
       parentId: parent.id,
@@ -59,23 +79,77 @@ export function createAnalysisTree(game = null) {
   return tree;
 }
 
+function normalizedMove(value) {
+  if (value === PASS) return PASS;
+  const move = Number(value);
+  return Number.isInteger(move) && move >= 0 && move < 64 ? move : null;
+}
+
+function pruneInvalidMoves(tree) {
+  const reachable = new Set(["root"]);
+
+  const walk = (nodeId, board, side) => {
+    const node = tree.nodes[nodeId];
+    if (!node) return;
+    const validChildren = [];
+    for (const childId of node.children) {
+      const child = tree.nodes[childId];
+      if (!child || child.parentId !== nodeId || child.side !== side) continue;
+      if (child.move === PASS) {
+        if (legalMoves(board, side).length) continue;
+        validChildren.push(childId);
+        reachable.add(childId);
+        walk(childId, board, opponent(side));
+        continue;
+      }
+      const next = applyMove(board, child.move, side);
+      if (!next) continue;
+      validChildren.push(childId);
+      reachable.add(childId);
+      walk(childId, next, opponent(side));
+    }
+    node.children = validChildren;
+    if (!validChildren.includes(node.preferredChildId)) {
+      node.preferredChildId = validChildren[0] ?? null;
+    }
+  };
+
+  walk("root", initialBoard(), BLACK);
+
+  for (const id of Object.keys(tree.nodes)) {
+    if (!reachable.has(id)) delete tree.nodes[id];
+  }
+
+  if (!tree.nodes[tree.currentNodeId]) {
+    let cursor = tree.nodes.root;
+    while (cursor?.preferredChildId && tree.nodes[cursor.preferredChildId]) {
+      cursor = tree.nodes[cursor.preferredChildId];
+    }
+    tree.currentNodeId = cursor?.id ?? "root";
+  }
+}
+
 export function normalizeTree(value) {
   if (!value || typeof value !== "object" || !value.nodes?.root) return null;
   const nodes = {};
   for (const [id, candidate] of Object.entries(value.nodes)) {
     if (!candidate || candidate.id !== id || !Array.isArray(candidate.children)) continue;
+    const isRoot = id === "root";
+    const move = isRoot ? null : normalizedMove(candidate.move);
+    const side = candidate.side === BLACK || candidate.side === WHITE ? candidate.side : null;
+    if (!isRoot && (move === null || side === null)) continue;
     nodes[id] = {
       id,
-      parentId: candidate.parentId ?? null,
-      move: candidate.move ?? null,
-      side: candidate.side ?? null,
+      parentId: isRoot ? null : (candidate.parentId ?? null),
+      move,
+      side: isRoot ? null : side,
       children: candidate.children.filter((childId) => typeof childId === "string"),
       preferredChildId: candidate.preferredChildId ?? null,
       source: candidate.source === "played" ? "played" : "analysis",
     };
   }
   if (!nodes.root) return null;
-  return {
+  const tree = {
     id: String(value.id || makeId("analysis")),
     gameId: value.gameId ? String(value.gameId) : null,
     createdAt: String(value.createdAt || new Date().toISOString()),
@@ -84,6 +158,8 @@ export function normalizeTree(value) {
     currentNodeId: nodes[value.currentNodeId] ? value.currentNodeId : "root",
     nodes,
   };
+  pruneInvalidMoves(tree);
+  return tree;
 }
 
 export function pathToNode(tree, nodeId = tree.currentNodeId) {
